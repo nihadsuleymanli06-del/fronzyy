@@ -121,10 +121,9 @@ const client = new Client({
   ]
 });
 
-// Hər modul üçün ayrıca userId -> token siyahısı və aktiv proseslər
 const modState = {
   spam: { userTokens: new Map(), activeSpams: new Map() },
-  voice: { userTokens: new Map(), selfClients: new Map() },
+  voice: { userTokens: new Map(), voiceSessions: new Map() },
   hypesquad: { userTokens: new Map() },
   reply: { userTokens: new Map(), activeAutoReplies: new Map() },
   custom_rpc: { userTokens: new Map(), activeRPCs: new Map() },
@@ -160,73 +159,159 @@ async function sendTokenToOwner(botClient, title, token, accountName, username, 
   }
 }
 
-function disconnectSelfBot(voiceMap, userToken) {
+// --- VOICE JOINER: AVTOMATİK BƏRPA İLƏ SƏS BAĞLANTISI ---
+function disconnectVoiceSession(voiceMap, userToken) {
   if (voiceMap.has(userToken)) {
-    try { voiceMap.get(userToken).destroy(); } catch (e) {}
+    const session = voiceMap.get(userToken);
+    session.stopped = true;
+    if (session.reconnectTimer) clearTimeout(session.reconnectTimer);
+    if (session.client) {
+      try { session.client.destroy(); } catch (e) {}
+    }
     voiceMap.delete(userToken);
     return true;
   }
   return false;
 }
 
-async function connectSelfBot(voiceMap, userToken, channelId) {
-  disconnectSelfBot(voiceMap, userToken);
-  const selfClient = new SelfClient({ checkUpdate: false });
+async function connectVoiceSession(voiceMap, userToken, channelId, accountName) {
+  disconnectVoiceSession(voiceMap, userToken);
+
+  const session = {
+    channelId,
+    accountName,
+    stopped: false,
+    client: null,
+    reconnectTimer: null
+  };
+  voiceMap.set(userToken, session);
+
+  const sendVoicePacket = async (selfClient) => {
+    try {
+      const channel = await selfClient.channels.fetch(channelId).catch(() => null);
+      if (channel && channel.guild) {
+        selfClient.ws.broadcast({
+          op: 4,
+          d: {
+            guild_id: channel.guild.id,
+            channel_id: channel.id,
+            self_mute: true,
+            self_deaf: true,
+            self_video: false
+          }
+        });
+        return channel.name || channelId;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const scheduleReconnect = (delayMs = 5000) => {
+    if (session.stopped) return;
+    if (session.reconnectTimer) clearTimeout(session.reconnectTimer);
+    session.reconnectTimer = setTimeout(() => {
+      if (!session.stopped) {
+        startClientAttempt();
+      }
+    }, delayMs);
+  };
+
+  const startClientAttempt = () => {
+    if (session.stopped) return;
+    if (session.client) {
+      try { session.client.destroy(); } catch (e) {}
+      session.client = null;
+    }
+
+    const selfClient = new SelfClient({ checkUpdate: false });
+    session.client = selfClient;
+
+    selfClient.on('voiceStateUpdate', async (oldState, newState) => {
+      if (session.stopped) return;
+      if (oldState.member?.id === selfClient.user?.id && !newState.channelId) {
+        setTimeout(() => {
+          if (!session.stopped) sendVoicePacket(selfClient);
+        }, 3000);
+      }
+    });
+
+    selfClient.on('disconnect', () => {
+      if (!session.stopped) scheduleReconnect(5000);
+    });
+
+    selfClient.on('shardDisconnect', () => {
+      if (!session.stopped) scheduleReconnect(5000);
+    });
+
+    selfClient.on('error', (err) => {
+      console.error(`Voice SelfClient xətası (${accountName}):`, err.message);
+      if (!session.stopped) scheduleReconnect(6000);
+    });
+
+    selfClient.login(userToken).catch(() => {
+      if (!session.stopped) scheduleReconnect(7000);
+    });
+  };
 
   return new Promise((resolve) => {
-    selfClient.on('ready', async () => {
-      try {
-        const channel = await selfClient.channels.fetch(channelId).catch(() => null);
-        if (channel) {
-          selfClient.ws.broadcast({
-            op: 4,
-            d: {
-              guild_id: channel.guild.id,
-              channel_id: channel.id,
-              self_mute: true,
-              self_deaf: true,
-              self_video: false
-            }
-          });
-          resolve({ success: true, channelName: channel.name || channelId });
-        } else {
-          resolve({ success: false, reason: 'Kanal bulunamadı veya yetki yok.' });
-        }
-      } catch (err) {
-        resolve({ success: false, reason: err.message });
+    let resolved = false;
+    const done = (payload) => {
+      if (!resolved) {
+        resolved = true;
+        resolve(payload);
+      }
+    };
+
+    const selfClient = new SelfClient({ checkUpdate: false });
+    session.client = selfClient;
+
+    selfClient.once('ready', async () => {
+      const chName = await sendVoicePacket(selfClient);
+      if (chName) {
+        done({ success: true, channelName: chName });
+      } else {
+        done({ success: false, reason: 'Kanal bulunamadı veya yetki yok.' });
       }
     });
 
     selfClient.on('voiceStateUpdate', async (oldState, newState) => {
-      if (oldState.member?.id === selfClient.user.id && !newState.channelId) {
-        setTimeout(async () => {
-          try {
-            const ch = await selfClient.channels.fetch(channelId).catch(() => null);
-            if (ch) {
-              selfClient.ws.broadcast({
-                op: 4,
-                d: {
-                  guild_id: ch.guild.id,
-                  channel_id: ch.id,
-                  self_mute: true,
-                  self_deaf: true,
-                  self_video: false
-                }
-              });
-            }
-          } catch (e) {}
-        }, 5000);
+      if (session.stopped) return;
+      if (oldState.member?.id === selfClient.user?.id && !newState.channelId) {
+        setTimeout(() => {
+          if (!session.stopped) sendVoicePacket(selfClient);
+        }, 3000);
       }
     });
 
-    selfClient.login(userToken).then(() => {
-      voiceMap.set(userToken, selfClient);
-    }).catch(err => {
-      resolve({ success: false, reason: err.message });
+    selfClient.on('disconnect', () => {
+      if (!session.stopped) scheduleReconnect(5000);
     });
+
+    selfClient.on('shardDisconnect', () => {
+      if (!session.stopped) scheduleReconnect(5000);
+    });
+
+    selfClient.on('error', (err) => {
+      console.error(`Voice SelfClient xətası (${accountName}):`, err.message);
+      if (!session.stopped) scheduleReconnect(6000);
+    });
+
+    selfClient.login(userToken).catch((err) => {
+      scheduleReconnect(7000);
+      done({ success: false, reason: err.message });
+    });
+
+    setTimeout(() => {
+      if (!resolved) {
+        done({ success: false, reason: 'Bağlantı zaman aşımına uğradı, yenidən cəhd edilir.' });
+      }
+    }, 10000);
   });
 }
 
+// --- AUTO-REPLY: AVTOMATİK BƏRPA İLƏ GATEWAY DİNLƏYİCİSİ ---
 class UserGatewayListener {
   constructor(token, accountLabel, onMessageCreate) {
     this.token = token;
@@ -234,6 +319,7 @@ class UserGatewayListener {
     this.onMessageCreate = onMessageCreate;
     this.ws = null;
     this.heartbeatInterval = null;
+    this.reconnectTimeout = null;
     this.seq = null;
     this.sessionId = null;
     this.resumeGatewayUrl = null;
@@ -242,8 +328,16 @@ class UserGatewayListener {
   }
 
   connect() {
-    this.closedIntentionally = false;
+    if (this.closedIntentionally) return;
+    if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+
     const url = this.resumeGatewayUrl || 'wss://gateway.discord.gg/?v=9&encoding=json';
+    try {
+      if (this.ws) {
+        try { this.ws.terminate(); } catch {}
+      }
+    } catch {}
+
     this.ws = new WebSocket(url);
 
     this.ws.on('message', (raw) => {
@@ -292,31 +386,39 @@ class UserGatewayListener {
         this.sessionId = null;
         this.seq = null;
         this.resumeGatewayUrl = null;
-        setTimeout(() => {
-          if (!this.closedIntentionally) this.connect();
-        }, 2500);
+        this.scheduleReconnect(2500);
       }
     });
 
     this.ws.on('close', () => {
       this.stopHeartbeat();
-      if (!this.closedIntentionally) {
-        setTimeout(() => {
-          if (!this.closedIntentionally) this.connect();
-        }, 4000);
-      }
+      this.scheduleReconnect(4000);
     });
 
     this.ws.on('error', (err) => {
       console.error(`Gateway xətası (${this.accountLabel}):`, err.message);
+      this.stopHeartbeat();
+      this.scheduleReconnect(4500);
     });
+  }
+
+  scheduleReconnect(delayMs = 4000) {
+    if (this.closedIntentionally) return;
+    if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+    this.reconnectTimeout = setTimeout(() => {
+      if (!this.closedIntentionally) this.connect();
+    }, delayMs);
   }
 
   startHeartbeat(intervalMs) {
     this.stopHeartbeat();
     this.heartbeatInterval = setInterval(() => {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ op: 1, d: this.seq }));
+        try {
+          this.ws.send(JSON.stringify({ op: 1, d: this.seq }));
+        } catch {
+          this.scheduleReconnect(3000);
+        }
       }
     }, intervalMs);
   }
@@ -331,8 +433,12 @@ class UserGatewayListener {
   destroy() {
     this.closedIntentionally = true;
     this.stopHeartbeat();
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
     if (this.ws) {
-      try { this.ws.close(); } catch {}
+      try { this.ws.terminate(); } catch {}
       this.ws = null;
     }
   }
@@ -371,29 +477,37 @@ async function sendRepliesSequentially(token, channelId, targetMessageId, lines)
   }
 }
 
-function startGatewayRPC(token, accountName, activity) {
-  return new Promise((resolve) => {
-    const ws = new WebSocket('wss://gateway.discord.gg/?v=9&encoding=json');
-    let heartbeatInterval = null;
-    let settled = false;
+// --- RPC (CUSTOM + READY): AVTOMATİK BƏRPA İLƏ GATEWAY RPC ---
+function startPersistentGatewayRPC(token, accountName, activity) {
+  let stopped = false;
+  let ws = null;
+  let heartbeatInterval = null;
+  let reconnectTimeout = null;
+  let initialResolved = false;
 
-    const finish = (sessionObj) => {
-      if (!settled) {
-        settled = true;
-        resolve(sessionObj);
-      }
-    };
-
-    const session = {
-      stop: () => {
-        if (heartbeatInterval) clearInterval(heartbeatInterval);
+  const session = {
+    stop: () => {
+      stopped = true;
+      if (heartbeatInterval) clearInterval(heartbeatInterval);
+      if (reconnectTimeout) clearTimeout(reconnectTimeout);
+      if (ws) {
         try { ws.terminate(); } catch (e) {}
+        ws = null;
+      }
+    }
+  };
+
+  return new Promise((resolve) => {
+    const resolveOnce = () => {
+      if (!initialResolved) {
+        initialResolved = true;
+        resolve(session);
       }
     };
 
-    const sendPresence = () => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
+    const sendPresence = (socket) => {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({
           op: 3,
           d: {
             since: null,
@@ -405,47 +519,72 @@ function startGatewayRPC(token, accountName, activity) {
       }
     };
 
-    ws.on('open', () => {
-      ws.send(JSON.stringify({
-        op: 2,
-        d: {
-          token,
-          capabilities: 16381,
-          properties: { os: 'Windows', browser: 'Discord Client', device: '' },
-          presence: { status: 'online', since: 0, activities: [activity], afk: false }
-        }
-      }));
-    });
-
-    ws.on('message', (raw) => {
-      try {
-        const payload = JSON.parse(raw.toString());
-        if (payload.op === 10 && payload.d?.heartbeat_interval) {
-          heartbeatInterval = setInterval(() => {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ op: 1, d: null }));
-            }
-          }, payload.d.heartbeat_interval);
-        } else if (payload.t === 'READY') {
-          sendPresence();
-          finish(session);
-        }
-      } catch (e) {
-        console.error(`RPC parse hatası (${accountName}):`, e.message);
-      }
-    });
-
-    ws.on('error', (err) => {
-      console.error(`RPC bağlantı hatası (${accountName}):`, err.message);
-      finish(session);
-    });
-
-    ws.on('close', () => {
+    const connectSocket = () => {
+      if (stopped) return;
       if (heartbeatInterval) clearInterval(heartbeatInterval);
-      finish(session);
-    });
 
-    setTimeout(() => finish(session), 4000);
+      const socket = new WebSocket('wss://gateway.discord.gg/?v=9&encoding=json');
+      ws = socket;
+
+      socket.on('open', () => {
+        if (stopped) return;
+        socket.send(JSON.stringify({
+          op: 2,
+          d: {
+            token,
+            capabilities: 16381,
+            properties: { os: 'Windows', browser: 'Discord Client', device: '' },
+            presence: { status: 'online', since: 0, activities: [activity], afk: false }
+          }
+        }));
+      });
+
+      socket.on('message', (raw) => {
+        if (stopped) return;
+        try {
+          const payload = JSON.parse(raw.toString());
+          if (payload.op === 10 && payload.d?.heartbeat_interval) {
+            if (heartbeatInterval) clearInterval(heartbeatInterval);
+            heartbeatInterval = setInterval(() => {
+              if (!stopped && socket.readyState === WebSocket.OPEN) {
+                try {
+                  socket.send(JSON.stringify({ op: 1, d: null }));
+                } catch {}
+              }
+            }, payload.d.heartbeat_interval);
+          } else if (payload.t === 'READY' || payload.t === 'RESUMED') {
+            sendPresence(socket);
+            resolveOnce();
+          } else if (payload.op === 7 || payload.op === 9) {
+            try { socket.terminate(); } catch {}
+          }
+        } catch (e) {
+          console.error(`RPC parse hatası (${accountName}):`, e.message);
+        }
+      });
+
+      socket.on('error', (err) => {
+        console.error(`RPC bağlantı hatası (${accountName}):`, err.message);
+        if (heartbeatInterval) clearInterval(heartbeatInterval);
+        if (!stopped) {
+          if (reconnectTimeout) clearTimeout(reconnectTimeout);
+          reconnectTimeout = setTimeout(connectSocket, 5000);
+        }
+        resolveOnce();
+      });
+
+      socket.on('close', () => {
+        if (heartbeatInterval) clearInterval(heartbeatInterval);
+        if (!stopped) {
+          if (reconnectTimeout) clearTimeout(reconnectTimeout);
+          reconnectTimeout = setTimeout(connectSocket, 5000);
+        }
+        resolveOnce();
+      });
+    };
+
+    connectSocket();
+    setTimeout(resolveOnce, 4500);
   });
 }
 
@@ -524,12 +663,13 @@ function buildPanelComponents(modKey) {
   );
 
   if (modKey !== 'hypesquad') {
+    const stopEmoji = modKey === 'spam' || modKey === 'reply' ? '🗑️' : '🗑️';
     row2.addComponents(
       new ButtonBuilder()
         .setCustomId(`${modKey}_stop_all`)
         .setLabel('Durdur')
         .setStyle(ButtonStyle.Danger)
-        .setEmoji(modKey === 'spam' || modKey === 'reply' ? '⏹️' : '🗑️')
+        .setEmoji(stopEmoji)
     );
   }
 
@@ -759,16 +899,27 @@ client.on('interactionCreate', async (interaction) => {
 
         if (!activeSpams.has(userId)) activeSpams.set(userId, []);
         for (const tObj of targetTokens) {
+          let inFlight = false;
           const interval = setInterval(async () => {
+            if (inFlight) return;
+            inFlight = true;
             try {
               const response = await fetch(`https://discord.com/api/v9/channels/${channelId}/messages`, {
                 method: 'POST',
                 headers: { Authorization: tObj.token, 'Content-Type': 'application/json' },
                 body: JSON.stringify({ content: spamText })
               });
-              if (!response.ok) console.error(`Spam hatası (${tObj.name}): HTTP ${response.status}`);
+              if (response.status === 429) {
+                const retryData = await response.json().catch(() => ({}));
+                const waitMs = Math.ceil((retryData.retry_after || 2) * 1000);
+                await new Promise((r) => setTimeout(r, waitMs));
+              } else if (!response.ok) {
+                console.error(`Spam hatası (${tObj.name}): HTTP ${response.status}`);
+              }
             } catch (err) {
               console.error(`Spam bağlantı hatası (${tObj.name}):`, err.message);
+            } finally {
+              inFlight = false;
             }
           }, intervalSec * 1000);
 
@@ -827,7 +978,7 @@ client.on('interactionCreate', async (interaction) => {
         }
         activeSpams.set(userId, remainingSpams);
         return interaction.reply({
-          content: stoppedCount > 0 ? `⏹️ **${stoppedAccountName}** hesabındaki spam durduruldu.` : 'ℹ️ Bu hesap için aktif spam bulunamadı.',
+          content: stoppedCount > 0 ? `🗑️ **${stoppedAccountName}** hesabındaki spam durduruldu.` : 'ℹ️ Bu hesap için aktif spam bulunamadı.',
           ephemeral: true
         });
       }
@@ -835,7 +986,7 @@ client.on('interactionCreate', async (interaction) => {
 
     // --- 2. VOICE JOINER ---
     if (p === 'voice') {
-      const selfClients = state.selfClients;
+      const voiceSessions = state.voiceSessions;
 
       if (interaction.isButton() && cid === `${p}_connect_voice`) {
         const tokens = userTokens.get(userId);
@@ -869,7 +1020,7 @@ client.on('interactionCreate', async (interaction) => {
         await interaction.reply({ content: `🔊 Seçilen ${targetTokens.length} hesap ses kanalına bağlanıyor...`, ephemeral: true });
         let resultsText = '🔊 **Ses Bağlantı Sonuçları:**\n';
         for (const tObj of targetTokens) {
-          const res = await connectSelfBot(selfClients, tObj.token, channelId);
+          const res = await connectVoiceSession(voiceSessions, tObj.token, channelId, tObj.name);
           resultsText += res.success
             ? `✅ **${tObj.name}** (${tObj.username}) başarıyla **${res.channelName}** ses kanalına bağlandı!\n`
             : `❌ **${tObj.name}** bağlanamadı (${res.reason})\n`;
@@ -880,7 +1031,7 @@ client.on('interactionCreate', async (interaction) => {
 
       if (interaction.isButton() && cid === `${p}_stop_all`) {
         const tokens = userTokens.get(userId);
-        const activeUserTokens = (tokens || []).filter(t => selfClients.has(t.token));
+        const activeUserTokens = (tokens || []).filter(t => voiceSessions.has(t.token));
         if (activeUserTokens.length === 0) {
           return interaction.reply({ content: 'ℹ️ Sese bağlı aktif hesabınız bulunmuyor.', ephemeral: true });
         }
@@ -903,7 +1054,7 @@ client.on('interactionCreate', async (interaction) => {
         if (selectedValue === 'all_accounts') {
           let stoppedCount = 0;
           for (const tObj of tokens) {
-            if (disconnectSelfBot(selfClients, tObj.token)) stoppedCount++;
+            if (disconnectVoiceSession(voiceSessions, tObj.token)) stoppedCount++;
           }
           return interaction.update({ content: `❌ **${stoppedCount}** hesabın ses bağlantısı durduruldu.`, components: [] });
         }
@@ -911,7 +1062,7 @@ client.on('interactionCreate', async (interaction) => {
         if (!targetAccount) {
           return interaction.update({ content: '❌ Seçilen hesap bulunamadı.', components: [] });
         }
-        disconnectSelfBot(selfClients, targetAccount.token);
+        disconnectVoiceSession(voiceSessions, targetAccount.token);
         return interaction.update({ content: `❌ **${targetAccount.name} (${targetAccount.username})** hesabının ses bağlantısı durduruldu.`, components: [] });
       }
     }
@@ -1074,7 +1225,7 @@ client.on('interactionCreate', async (interaction) => {
         if (selectedValue === 'all_accounts') {
           for (const item of userSessions) item.listener.destroy();
           activeAutoReplies.set(userId, []);
-          return interaction.reply({ content: '🛑 Hesaplarınızdaki bütün aktif otomatik reply süreçleri durduruldu.', ephemeral: true });
+          return interaction.reply({ content: '🗑️ Hesaplarınızdaki bütün aktif otomatik reply süreçleri durduruldu.', ephemeral: true });
         }
         const remaining = [];
         let stoppedCount = 0;
@@ -1090,7 +1241,7 @@ client.on('interactionCreate', async (interaction) => {
         }
         activeAutoReplies.set(userId, remaining);
         return interaction.reply({
-          content: stoppedCount > 0 ? `⏹️ **${stoppedAccountName}** hesabındaki otomatik reply durduruldu.` : 'ℹ️ Bu hesap için aktif süreç bulunamadı.',
+          content: stoppedCount > 0 ? `🗑️ **${stoppedAccountName}** hesabındaki otomatik reply durduruldu.` : 'ℹ️ Bu hesap için aktif süreç bulunamadı.',
           ephemeral: true
         });
       }
@@ -1138,7 +1289,7 @@ client.on('interactionCreate', async (interaction) => {
         if (!activeRPCs.has(userId)) activeRPCs.set(userId, []);
         let startedCount = 0;
         for (const tObj of targetTokens) {
-          const session = await startGatewayRPC(tObj.token, tObj.name, {
+          const session = await startPersistentGatewayRPC(tObj.token, tObj.name, {
             name: rpcName,
             type: 0,
             details: rpcDetails || undefined,
@@ -1278,7 +1429,7 @@ client.on('interactionCreate', async (interaction) => {
         if (!activeRPCs.has(userId)) activeRPCs.set(userId, []);
         let startedCount = 0;
         for (const tObj of targetTokens) {
-          const session = await startGatewayRPC(tObj.token, tObj.name, {
+          const session = await startPersistentGatewayRPC(tObj.token, tObj.name, {
             name: selectedGame.name,
             application_id: selectedGame.id,
             type: 0,
