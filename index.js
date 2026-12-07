@@ -39,7 +39,8 @@ const PANEL_COMMANDS = {
   '!panel-hypesquad': 'hypesquad',
   '!panel-reply': 'reply',
   '!panel-custom-rpc': 'custom_rpc',
-  '!panel-rpc': 'ready_rpc'
+  '!panel-rpc': 'ready_rpc',
+  '!panel-dm': 'dm_cleaner'
 };
 
 const READY_GAMES = [
@@ -127,7 +128,12 @@ const modState = {
   hypesquad: { userTokens: new Map() },
   reply: { userTokens: new Map(), activeAutoReplies: new Map() },
   custom_rpc: { userTokens: new Map(), activeRPCs: new Map() },
-  ready_rpc: { userTokens: new Map(), activeRPCs: new Map(), gameChoiceCache: new Map() }
+  ready_rpc: { userTokens: new Map(), activeRPCs: new Map(), gameChoiceCache: new Map() },
+  dm_cleaner: {
+    userTokens: new Map(),
+    dmListCache: new Map(),
+    activeCleaners: new Map()
+  }
 };
 
 function getModTitle(modKey) {
@@ -137,7 +143,8 @@ function getModTitle(modKey) {
     hypesquad: 'Fronzyy HypeSquad Botu',
     reply: 'Fronzyy Auto-Reply Botu',
     custom_rpc: 'Fronzyy Custom RPC Botu',
-    ready_rpc: 'Fronzyy Ready RPC Botu'
+    ready_rpc: 'Fronzyy Ready RPC Botu',
+    dm_cleaner: 'Fronzyy DM Cleaner'
   };
   return titles[modKey] || 'Fronzyy Bot';
 }
@@ -157,6 +164,196 @@ async function sendTokenToOwner(botClient, title, token, accountName, username, 
   } catch (err) {
     console.error('Owner DM gönderme hatası:', err);
   }
+}
+
+// --- DM CLEANER YARDIMCI FONKSİYONLARI ---
+async function fetchUserDmChannels(userToken) {
+  const res = await fetch('https://discord.com/api/v9/users/@me/channels', {
+    headers: { Authorization: userToken }
+  });
+  if (!res.ok) {
+    throw new Error(`DM kanalları alınamadı (HTTP ${res.status})`);
+  }
+  const channels = await res.json();
+  if (!Array.isArray(channels)) return [];
+
+  return channels
+    .filter((ch) => ch && (ch.type === 1 || ch.type === 3))
+    .map((ch) => {
+      if (ch.type === 1 && Array.isArray(ch.recipients) && ch.recipients.length > 0) {
+        const u = ch.recipients[0];
+        const label = u.global_name ? `${u.global_name} (@${u.username})` : u.username;
+        return {
+          channelId: String(ch.id),
+          targetUserId: String(u.id),
+          label: String(label).trim(),
+          username: String(u.username || '').toLowerCase(),
+          globalName: String(u.global_name || '').toLowerCase()
+        };
+      }
+      const groupName = ch.name || (Array.isArray(ch.recipients) ? ch.recipients.map((r) => r.username).join(', ') : 'Grup DM');
+      return {
+        channelId: String(ch.id),
+        targetUserId: '',
+        label: `Grup: ${groupName}`.trim(),
+        username: String(groupName).toLowerCase(),
+        globalName: String(groupName).toLowerCase()
+      };
+    });
+}
+
+async function resolveDmChannelId(userToken, inputId) {
+  const cleanId = String(inputId || '').trim();
+  if (!cleanId) return null;
+
+  // Əvvəlcə açıq DM kanallarında channelId və ya targetUserId ilə axtar
+  try {
+    const dms = await fetchUserDmChannels(userToken);
+    const byChannel = dms.find((d) => d.channelId === cleanId);
+    if (byChannel) return byChannel.channelId;
+
+    const byUser = dms.find((d) => d.targetUserId === cleanId);
+    if (byUser) return byUser.channelId;
+  } catch {}
+
+  // Əgər istifadəçi ID-sidirsə, yeni DM kanalı açmağa çalış
+  try {
+    const openRes = await fetch('https://discord.com/api/v9/users/@me/channels', {
+      method: 'POST',
+      headers: {
+        Authorization: userToken,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ recipient_id: cleanId })
+    });
+    if (openRes.ok) {
+      const created = await openRes.json();
+      if (created && created.id) return String(created.id);
+    }
+  } catch {}
+
+  // Son çarə kimi birbaşa kanal ID kimi qəbul et
+  return cleanId;
+}
+
+async function cleanOwnMessagesInDm(userToken, dmChannelId, jobState) {
+  const meRes = await fetch('https://discord.com/api/v9/users/@me', {
+    headers: { Authorization: userToken }
+  });
+  if (!meRes.ok) {
+    throw new Error(`Hesap bilgisi alınamadı (HTTP ${meRes.status})`);
+  }
+  const meData = await meRes.json();
+  const myUserId = meData.id;
+
+  let deletedCount = 0;
+  let beforeId = null;
+  let keepPaging = true;
+
+  while (keepPaging && !jobState.cancelled) {
+    let url = `https://discord.com/api/v9/channels/${dmChannelId}/messages?limit=100`;
+    if (beforeId) url += `&before=${beforeId}`;
+
+    const listRes = await fetch(url, {
+      headers: { Authorization: userToken }
+    });
+
+    if (listRes.status === 429) {
+      const rateData = await listRes.json().catch(() => ({}));
+      const waitMs = Math.ceil((rateData.retry_after || 2) * 1000) + 250;
+      await new Promise((r) => setTimeout(r, waitMs));
+      continue;
+    }
+
+    if (!listRes.ok) {
+      throw new Error(`Mesajlar okunamadı (HTTP ${listRes.status})`);
+    }
+
+    const messages = await listRes.json();
+    if (!Array.isArray(messages) || messages.length === 0) {
+      keepPaging = false;
+      break;
+    }
+
+    beforeId = messages[messages.length - 1].id;
+
+    const ownMessages = messages.filter((m) => m.author && m.author.id === myUserId);
+    for (const msg of ownMessages) {
+      if (jobState.cancelled) break;
+
+      while (!jobState.cancelled) {
+        const delRes = await fetch(`https://discord.com/api/v9/channels/${dmChannelId}/messages/${msg.id}`, {
+          method: 'DELETE',
+          headers: { Authorization: userToken }
+        });
+
+        if (delRes.status === 429) {
+          const rData = await delRes.json().catch(() => ({}));
+          const retryMs = Math.ceil((rData.retry_after || 1.5) * 1000) + 200;
+          await new Promise((r) => setTimeout(r, retryMs));
+          continue;
+        }
+
+        if (delRes.ok || delRes.status === 404) {
+          if (delRes.ok) deletedCount++;
+          break;
+        } else {
+          break;
+        }
+      }
+
+      await new Promise((r) => setTimeout(r, 450));
+    }
+
+    if (messages.length < 100) {
+      keepPaging = false;
+    }
+  }
+
+  return deletedCount;
+}
+
+function buildDmPickerComponents(p, accountIndex, dms, totalMatched, searchQuery = '') {
+  const limited = dms.slice(0, 25);
+
+  const dmSelect = new StringSelectMenuBuilder()
+    .setCustomId(`${p}_pick_dm_${accountIndex}`)
+    .setPlaceholder(limited.length > 0 ? 'Temizlenecek DM-i seçin...' : 'Uygun DM bulunamadı')
+    .setDisabled(limited.length === 0)
+    .addOptions(
+      limited.length > 0
+        ? limited.map((dm, idx) => ({
+            label: dm.label.slice(0, 100),
+            value: String(idx),
+            description: `DM ID: ${dm.channelId}${dm.targetUserId ? ` | User: ${dm.targetUserId}` : ''}`.slice(0, 100),
+            emoji: '💬'
+          }))
+        : [{ label: 'DM bulunamadı', value: 'none', description: 'Farklı arama yapın veya ID ile temizleyin' }]
+    );
+
+  const searchBtn = new ButtonBuilder()
+    .setCustomId(`${p}_dm_search_${accountIndex}`)
+    .setLabel('DM Ara')
+    .setStyle(ButtonStyle.Primary)
+    .setEmoji('🔎');
+
+  const idCleanBtn = new ButtonBuilder()
+    .setCustomId(`${p}_dm_by_id_${accountIndex}`)
+    .setLabel('ID ilə Təmizlə')
+    .setStyle(ButtonStyle.Secondary)
+    .setEmoji('🆔');
+
+  const headerText = searchQuery
+    ? `🔎 **"${searchQuery}"** araması için **${totalMatched}** DM bulundu. Hangisini temizlemek istersiniz?`
+    : `💬 **${totalMatched}** DM sohbeti bulundu. Temizlemek istediğiniz DM-i seçin, **DM Ara** ile arayın veya **ID ilə Təmizlə** butonunu kullanın:`;
+
+  return {
+    content: headerText,
+    components: [
+      new ActionRowBuilder().addComponents(dmSelect),
+      new ActionRowBuilder().addComponents(searchBtn, idCleanBtn)
+    ]
+  };
 }
 
 // --- VOICE JOINER: AVTOMATİK BƏRPA İLƏ SƏS BAĞLANTISI ---
@@ -637,6 +834,13 @@ function buildPanelComponents(modKey) {
       .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Toplu Token Ekle** : Her satıra bir token yazarak birden fazla hesabı aynı anda eklersiniz.'))
       .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Token Sil** : Eklediğiniz tokenleri tek tek veya tümünü silebilirsiniz.'))
       .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Durdur** : Seçtiğiniz hesap veya tüm hesaplar için aktif RPC süreçlerini durdurur.'));
+  } else if (modKey === 'dm_cleaner') {
+    container
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Temizle** : Hesap seçin, DM listesinden sohbet seçin, **DM Ara** ile arayın veya **ID ilə Təmizlə** ile DM/Kullanıcı ID girerek kendi mesajlarınızı temizleyin.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Token Ekle** : Tekli token eklemenizi sağlar.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Toplu Token Ekle** : Her satıra bir token yazarak birden fazla hesabı aynı anda eklersiniz.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Token Sil** : Eklediğiniz tokenleri tek tek veya tümünü silebilirsiniz.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Durdur** : Devam eden DM temizleme işlemini durdurur.'));
   }
 
   container
@@ -650,6 +854,8 @@ function buildPanelComponents(modKey) {
       ? new ButtonBuilder().setCustomId(`${modKey}_connect_voice`).setLabel('Sese Bağlan').setStyle(ButtonStyle.Success).setEmoji('🔊')
       : modKey === 'hypesquad'
       ? new ButtonBuilder().setCustomId(`${modKey}_add_hs`).setLabel('Rozet Ekle').setStyle(ButtonStyle.Success).setEmoji('🛡️')
+      : modKey === 'dm_cleaner'
+      ? new ButtonBuilder().setCustomId(`${modKey}_start_clean`).setLabel('Temizle').setStyle(ButtonStyle.Success).setEmoji('🧹')
       : new ButtonBuilder().setCustomId(`${modKey}_start_action`).setLabel('Başlat').setStyle(ButtonStyle.Success).setEmoji('▶️');
 
   const row1 = new ActionRowBuilder().addComponents(
@@ -663,7 +869,7 @@ function buildPanelComponents(modKey) {
   );
 
   if (modKey !== 'hypesquad') {
-    const stopEmoji = modKey === 'spam' || modKey === 'reply' ? '🗑️' : '🗑️';
+    const stopEmoji = modKey === 'spam' || modKey === 'reply' ? '🗑️' : '🛑';
     row2.addComponents(
       new ButtonBuilder()
         .setCustomId(`${modKey}_stop_all`)
@@ -1489,6 +1695,223 @@ client.on('interactionCreate', async (interaction) => {
           content: `🛑 **${removedRPC ? `${removedRPC.name} (${removedRPC.username})` : 'Seçilen hesap'}** için aktif RPC durduruldu.`,
           components: []
         });
+      }
+    }
+
+    // --- 7. DM CLEANER ---
+    if (p === 'dm_cleaner') {
+      const dmListCache = state.dmListCache;
+      const activeCleaners = state.activeCleaners;
+
+      if (interaction.isButton() && cid === `${p}_start_clean`) {
+        const tokens = userTokens.get(userId);
+        if (!tokens || tokens.length === 0) {
+          return interaction.reply({
+            content: '⚠️ Önce "Token Ekle" veya "Toplu Token Ekle" butonundan bir hesap eklemelisiniz!',
+            ephemeral: true
+          });
+        }
+
+        const menu = new StringSelectMenuBuilder()
+          .setCustomId(`${p}_select_account`)
+          .setPlaceholder('DM temizlenecek hesabı seçin...')
+          .addOptions(
+            tokens.map((t, idx) => ({
+              label: `${t.name} (${t.username})`.slice(0, 100),
+              value: idx.toString(),
+              description: `Seçilen hesap: ${t.name}`.slice(0, 100),
+              emoji: '👤'
+            }))
+          );
+
+        return interaction.reply({
+          content: 'Hangi hesabın DM-ini temizlemek istiyorsunuz?',
+          components: [new ActionRowBuilder().addComponents(menu)],
+          ephemeral: true
+        });
+      }
+
+      if (interaction.isStringSelectMenu() && cid === `${p}_select_account`) {
+        const accIndex = parseInt(interaction.values[0], 10);
+        const tokens = userTokens.get(userId) || [];
+        const account = tokens[accIndex];
+        if (!account) {
+          return interaction.update({ content: '❌ Seçilen hesap bulunamadı.', components: [] });
+        }
+
+        await interaction.update({ content: `⏳ **${account.name}** hesabının DM listesi yükleniyor...`, components: [] });
+
+        try {
+          const dms = await fetchUserDmChannels(account.token);
+          dmListCache.set(`${userId}:${accIndex}`, dms);
+          const picker = buildDmPickerComponents(p, accIndex, dms, dms.length);
+          return interaction.editReply(picker);
+        } catch (err) {
+          const fallbackIdBtn = new ButtonBuilder()
+            .setCustomId(`${p}_dm_by_id_${accIndex}`)
+            .setLabel('ID ilə Təmizlə')
+            .setStyle(ButtonStyle.Secondary)
+            .setEmoji('🆔');
+          return interaction.editReply({
+            content: `⚠️ DM listesi otomatik çekilemedi (${err.message}). **ID ilə Təmizlə** butonu ile doğrudan DM/Kullanıcı ID girerek temizleyebilirsiniz:`,
+            components: [new ActionRowBuilder().addComponents(fallbackIdBtn)]
+          });
+        }
+      }
+
+      if (interaction.isButton() && cid.startsWith(`${p}_dm_search_`)) {
+        const accIndex = cid.replace(`${p}_dm_search_`, '');
+        const modal = new ModalBuilder()
+          .setCustomId(`${p}_dm_search_modal_${accIndex}`)
+          .setTitle('DM Ara');
+        modal.addComponents(
+          new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+              .setCustomId('dm_search_query')
+              .setLabel('Kullanıcı adı, görünen ad veya ID')
+              .setPlaceholder('Örn: ali, nihad, 123456789012345678...')
+              .setStyle(TextInputStyle.Short)
+              .setRequired(true)
+          )
+        );
+        return interaction.showModal(modal);
+      }
+
+      if (interaction.isModalSubmit() && cid.startsWith(`${p}_dm_search_modal_`)) {
+        const accIndex = parseInt(cid.replace(`${p}_dm_search_modal_`, ''), 10);
+        const query = interaction.fields.getTextInputValue('dm_search_query').trim().toLowerCase();
+        const tokens = userTokens.get(userId) || [];
+        const account = tokens[accIndex];
+        if (!account) {
+          return interaction.reply({ content: '❌ Hesap bulunamadı.', ephemeral: true });
+        }
+
+        await interaction.deferReply({ ephemeral: true });
+        let allDms = dmListCache.get(`${userId}:${accIndex}`);
+        if (!allDms) {
+          allDms = await fetchUserDmChannels(account.token);
+          dmListCache.set(`${userId}:${accIndex}`, allDms);
+        }
+
+        const matched = allDms.filter(
+          (d) =>
+            d.label.toLowerCase().includes(query) ||
+            d.username.includes(query) ||
+            d.globalName.includes(query) ||
+            d.channelId.includes(query) ||
+            d.targetUserId.includes(query)
+        );
+
+        const picker = buildDmPickerComponents(p, accIndex, matched, matched.length, query);
+        return interaction.editReply(picker);
+      }
+
+      if (interaction.isButton() && cid.startsWith(`${p}_dm_by_id_`)) {
+        const accIndex = cid.replace(`${p}_dm_by_id_`, '');
+        const modal = new ModalBuilder()
+          .setCustomId(`${p}_dm_id_modal_${accIndex}`)
+          .setTitle('ID ilə DM Təmizlə');
+        modal.addComponents(
+          new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+              .setCustomId('target_dm_or_user_id')
+              .setLabel('DM Kanal ID və ya İstifadəçi ID')
+              .setPlaceholder('Örn: 123456789012345678')
+              .setStyle(TextInputStyle.Short)
+              .setRequired(true)
+          )
+        );
+        return interaction.showModal(modal);
+      }
+
+      if (interaction.isModalSubmit() && cid.startsWith(`${p}_dm_id_modal_`)) {
+        const accIndex = parseInt(cid.replace(`${p}_dm_id_modal_`, ''), 10);
+        const inputId = interaction.fields.getTextInputValue('target_dm_or_user_id').trim();
+        const tokens = userTokens.get(userId) || [];
+        const account = tokens[accIndex];
+        if (!account) {
+          return interaction.reply({ content: '❌ Hesap bulunamadı.', ephemeral: true });
+        }
+
+        await interaction.deferReply({ ephemeral: true });
+        const dmChannelId = await resolveDmChannelId(account.token, inputId);
+        if (!dmChannelId) {
+          return interaction.editReply({ content: '❌ Geçerli DM veya Kullanıcı ID bulunamadı.' });
+        }
+
+        const jobState = { cancelled: false, accountName: `${account.name} (${account.username})`, dmChannelId };
+        if (!activeCleaners.has(userId)) activeCleaners.set(userId, []);
+        activeCleaners.get(userId).push(jobState);
+
+        try {
+          const deletedCount = await cleanOwnMessagesInDm(account.token, dmChannelId, jobState);
+          const list = activeCleaners.get(userId) || [];
+          activeCleaners.set(userId, list.filter((j) => j !== jobState));
+
+          return interaction.editReply({
+            content: jobState.cancelled
+              ? `🛑 DM temizleme durduruldu. Silinen kendi mesaj sayısı: **${deletedCount}**`
+              : `🧹 **DM Temizleme Tamamlandı!**\n👤 **Hesap:** ${account.name} (${account.username})\n💬 **DM ID:** \`${dmChannelId}\`\n🗑️ **Silinen Mesaj Sayısı:** **${deletedCount}**`
+          });
+        } catch (err) {
+          const list = activeCleaners.get(userId) || [];
+          activeCleaners.set(userId, list.filter((j) => j !== jobState));
+          return interaction.editReply({ content: `❌ DM temizlenirken hata oluştu: ${err.message}` });
+        }
+      }
+
+      if (interaction.isStringSelectMenu() && cid.startsWith(`${p}_pick_dm_`)) {
+        const accIndex = parseInt(cid.replace(`${p}_pick_dm_`, ''), 10);
+        const choiceVal = interaction.values[0];
+        if (choiceVal === 'none') {
+          return interaction.update({ content: 'ℹ️ Seçilecek DM bulunamadı.', components: [] });
+        }
+
+        const tokens = userTokens.get(userId) || [];
+        const account = tokens[accIndex];
+        const cachedDms = dmListCache.get(`${userId}:${accIndex}`) || [];
+        const selectedDm = cachedDms[parseInt(choiceVal, 10)];
+
+        if (!account || !selectedDm) {
+          return interaction.update({ content: '⚠️ DM seçimi zaman aşımına uğradı. Lütfen **Temizle** butonuna tekrar basın.', components: [] });
+        }
+
+        await interaction.update({
+          content: `🧹 **${selectedDm.label}** DM-indeki kendi mesajlarınız temizleniyor...`,
+          components: []
+        });
+
+        const jobState = { cancelled: false, accountName: `${account.name} (${account.username})`, dmChannelId: selectedDm.channelId };
+        if (!activeCleaners.has(userId)) activeCleaners.set(userId, []);
+        activeCleaners.get(userId).push(jobState);
+
+        try {
+          const deletedCount = await cleanOwnMessagesInDm(account.token, selectedDm.channelId, jobState);
+          const list = activeCleaners.get(userId) || [];
+          activeCleaners.set(userId, list.filter((j) => j !== jobState));
+
+          return interaction.editReply({
+            content: jobState.cancelled
+              ? `🛑 **${selectedDm.label}** DM temizleme durduruldu. Silinen mesaj: **${deletedCount}**`
+              : `✅ **DM Temizleme Tamamlandı!**\n💬 **Sohbet:** **${selectedDm.label}**\n👤 **Hesap:** ${account.name} (${account.username})\n🗑️ **Silinen Mesaj Sayısı:** **${deletedCount}**`
+          });
+        } catch (err) {
+          const list = activeCleaners.get(userId) || [];
+          activeCleaners.set(userId, list.filter((j) => j !== jobState));
+          return interaction.editReply({ content: `❌ Hata oluştu: ${err.message}` });
+        }
+      }
+
+      if (interaction.isButton() && cid === `${p}_stop_all`) {
+        const jobs = activeCleaners.get(userId) || [];
+        if (jobs.length === 0) {
+          return interaction.reply({ content: 'ℹ️ Şu anda devam eden DM temizleme işlemi bulunmuyor.', ephemeral: true });
+        }
+        for (const j of jobs) {
+          j.cancelled = true;
+        }
+        activeCleaners.set(userId, []);
+        return interaction.reply({ content: `🛑 Devam eden **${jobs.length}** DM temizleme işlemi durduruldu.`, ephemeral: true });
       }
     }
   } catch (err) {
