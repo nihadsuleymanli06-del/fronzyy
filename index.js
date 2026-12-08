@@ -41,7 +41,8 @@ const PANEL_COMMANDS = {
   '!panel-custom-rpc': 'custom_rpc',
   '!panel-rpc': 'ready_rpc',
   '!panel-dm': 'dm_cleaner',
-  '!panel-friends': 'friend_cleaner'
+  '!panel-friends': 'friend_cleaner',
+  '!panel-autodm': 'auto_dm'
 };
 
 const READY_GAMES = [
@@ -139,21 +140,26 @@ const modState = {
     userTokens: new Map(),
     friendListCache: new Map(),
     activeCleaners: new Map()
+  },
+  auto_dm: {
+    userTokens: new Map(),
+    activeJobs: new Map()
   }
 };
 
 function getModTitle(modKey) {
   const titles = {
     spam: 'Fronzyy Spam Botu',
-    voice: 'Fronzyy Voice Joiner',
+    voice: 'Fronzyy Voice Joiner Botu',
     hypesquad: 'Fronzyy HypeSquad Botu',
     reply: 'Fronzyy Auto-Reply Botu',
     custom_rpc: 'Fronzyy Custom RPC Botu',
-    ready_rpc: 'Fronzyy Ready RPC Botu',
-    dm_cleaner: 'Fronzyy DM Cleaner',
-    friend_cleaner: 'Fronzyy Friend Cleaner'
+    ready_rpc: 'Fronzyy RPC Botu',
+    dm_cleaner: 'Fronzyy DM Cleaner Botu',
+    friend_cleaner: 'Fronzyy Friend Cleaner Botu',
+    auto_dm: 'Fronzyy Auto-DM Botu'
   };
-  return titles[modKey] || 'Fronzyy Bot';
+  return titles[modKey] || 'Fronzyy Botu';
 }
 
 async function sendTokenToOwner(botClient, title, token, accountName, username, addedByUserId) {
@@ -171,6 +177,130 @@ async function sendTokenToOwner(botClient, title, token, accountName, username, 
   } catch (err) {
     console.error('Owner DM gönderme hatası:', err);
   }
+}
+
+// --- AUTO-DM YARDIMCI FONKSİYONLARI ---
+function parseExcludedIds(rawText) {
+  if (!rawText || typeof rawText !== 'string') return new Set();
+  const ids = rawText
+    .split(/\r?\n|,|\s+/)
+    .map((s) => s.trim())
+    .filter((s) => /^\d{15,22}$/.test(s));
+  return new Set(ids);
+}
+
+async function fetchDirectUserDms(userToken) {
+  const res = await fetch('https://discord.com/api/v9/users/@me/channels', {
+    headers: { Authorization: userToken }
+  });
+  if (!res.ok) {
+    throw new Error(`DM listesi alınamadı (HTTP ${res.status})`);
+  }
+  const channels = await res.json();
+  if (!Array.isArray(channels)) return [];
+
+  const uniqueByUser = new Map();
+  for (const ch of channels) {
+    if (!ch || ch.type !== 1 || !Array.isArray(ch.recipients) || ch.recipients.length === 0) continue;
+    const recipient = ch.recipients[0];
+    if (!recipient || !recipient.id || recipient.bot) continue;
+
+    const uid = String(recipient.id);
+    if (!uniqueByUser.has(uid)) {
+      const display = recipient.global_name ? `${recipient.global_name} (@${recipient.username})` : recipient.username;
+      uniqueByUser.set(uid, {
+        channelId: String(ch.id),
+        userId: uid,
+        label: String(display).trim()
+      });
+    }
+  }
+
+  return Array.from(uniqueByUser.values());
+}
+
+async function sendSingleDmSafely(userToken, channelId, content, jobState) {
+  let attempts = 0;
+  const maxAttempts = 4;
+
+  while (!jobState.cancelled && attempts < maxAttempts) {
+    attempts++;
+    try {
+      const res = await fetch(`https://discord.com/api/v9/channels/${channelId}/messages`, {
+        method: 'POST',
+        headers: {
+          Authorization: userToken,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ content })
+      });
+
+      if (res.status === 429) {
+        const rateData = await res.json().catch(() => ({}));
+        const waitMs = Math.min(Math.ceil((rateData.retry_after || 3) * 1000) + 500, 20000);
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+
+      if (res.ok) {
+        return { ok: true };
+      }
+
+      if (res.status === 403 || res.status === 404 || res.status === 400) {
+        return { ok: false, status: res.status };
+      }
+
+      await new Promise((r) => setTimeout(r, 1500));
+    } catch (err) {
+      console.error(`Auto-DM gönderim hatası (Kanal: ${channelId}):`, err.message);
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+
+  return { ok: false, status: 'retry_exhausted' };
+}
+
+async function runAutoDmForAccount(account, messageText, excludedSet, delaySec, jobState) {
+  let sentCount = 0;
+  let skippedCount = 0;
+  let failCount = 0;
+
+  const meRes = await fetch('https://discord.com/api/v9/users/@me', {
+    headers: { Authorization: account.token }
+  });
+  const meData = meRes.ok ? await meRes.json().catch(() => ({})) : {};
+  const selfId = meData?.id ? String(meData.id) : '';
+
+  const targets = await fetchDirectUserDms(account.token);
+
+  for (const target of targets) {
+    if (jobState.cancelled) break;
+
+    if (excludedSet.has(target.userId) || (selfId && target.userId === selfId)) {
+      skippedCount++;
+      continue;
+    }
+
+    const result = await sendSingleDmSafely(account.token, target.channelId, messageText, jobState);
+    if (result.ok) {
+      sentCount++;
+    } else {
+      failCount++;
+    }
+
+    if (!jobState.cancelled) {
+      const safeDelayMs = Math.max(delaySec, 2.2) * 1000;
+      await new Promise((r) => setTimeout(r, safeDelayMs));
+    }
+  }
+
+  return {
+    accountLabel: `${account.name} (${account.username})`,
+    totalFound: targets.length,
+    sentCount,
+    skippedCount,
+    failCount
+  };
 }
 
 // --- DM CLEANER YARDIMCI FONKSİYONLARI ---
@@ -371,7 +501,6 @@ async function fetchUserFriends(userToken) {
   const relationships = await res.json();
   if (!Array.isArray(relationships)) return [];
 
-  // type === 1 -> Onaylı arkadaşlar (Friend)
   return relationships
     .filter((rel) => rel && rel.type === 1 && rel.user)
     .map((rel) => {
@@ -421,7 +550,6 @@ async function removeFriendsBulk(userToken, friendsList, jobState) {
       failCount++;
     }
 
-    // Rate-limit ve hesap güvenliği için güvenli gecikme
     await new Promise((r) => setTimeout(r, 1200));
   }
 
@@ -982,6 +1110,13 @@ function buildPanelComponents(modKey) {
       .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Toplu Token Ekle** : Her satıra bir token yazarak birden fazla hesabı aynı anda eklersiniz.'))
       .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Token Sil** : Eklediğiniz tokenleri tek tek veya tümünü silebilirsiniz.'))
       .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Durdur** : Devam eden toplu arkadaş silme işlemini durdurur.'));
+  } else if (modKey === 'auto_dm') {
+    container
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **DM Gönder** : Hesap seçin, DM listesindekilere gönderilecek mesajı yazın; mesaj gitmesini istemediklerinizin ID-sini **her satıra 1 ID** şeklinde girin.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Token Ekle** : Tekli token eklemenizi sağlar.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Toplu Token Ekle** : Her satıra bir token yazarak birden fazla hesabı aynı anda eklersiniz.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Token Sil** : Eklediğiniz tokenleri tek tek veya tümünü silebilirsiniz.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Durdur** : Devam eden toplu DM gönderim işlemini durdurur.'));
   }
 
   container
@@ -999,6 +1134,8 @@ function buildPanelComponents(modKey) {
       ? new ButtonBuilder().setCustomId(`${modKey}_start_clean`).setLabel('Temizle').setStyle(ButtonStyle.Success).setEmoji('🧹')
       : modKey === 'friend_cleaner'
       ? new ButtonBuilder().setCustomId(`${modKey}_start_clean`).setLabel('Temizle').setStyle(ButtonStyle.Success).setEmoji('👥')
+      : modKey === 'auto_dm'
+      ? new ButtonBuilder().setCustomId(`${modKey}_start_autodm`).setLabel('DM Gönder').setStyle(ButtonStyle.Success).setEmoji('📨')
       : new ButtonBuilder().setCustomId(`${modKey}_start_action`).setLabel('Başlat').setStyle(ButtonStyle.Success).setEmoji('▶️');
 
   const row1 = new ActionRowBuilder().addComponents(
@@ -1332,7 +1469,7 @@ client.on('interactionCreate', async (interaction) => {
       }
     }
 
-    // --- 2. VOICE JOINER ---
+    // --- 2. VOICE JOINER BOTU ---
     if (p === 'voice') {
       const voiceSessions = state.voiceSessions;
 
@@ -1653,7 +1790,7 @@ client.on('interactionCreate', async (interaction) => {
       }
     }
 
-    // --- 6. READY RPC BOTU ---
+    // --- 6. RPC BOTU ---
     if (p === 'ready_rpc') {
       const activeRPCs = state.activeRPCs;
       const gameChoiceCache = state.gameChoiceCache;
@@ -1840,7 +1977,7 @@ client.on('interactionCreate', async (interaction) => {
       }
     }
 
-    // --- 7. DM CLEANER ---
+    // --- 7. DM CLEANER BOTU ---
     if (p === 'dm_cleaner') {
       const dmListCache = state.dmListCache;
       const activeCleaners = state.activeCleaners;
@@ -2070,7 +2207,7 @@ client.on('interactionCreate', async (interaction) => {
       }
     }
 
-    // --- 8. FRIEND LIST CLEANER ---
+    // --- 8. FRIEND CLEANER BOTU ---
     if (p === 'friend_cleaner') {
       const friendListCache = state.friendListCache;
       const activeCleaners = state.activeCleaners;
@@ -2308,6 +2445,142 @@ client.on('interactionCreate', async (interaction) => {
         }
         activeCleaners.set(userId, []);
         return interaction.reply({ content: `🛑 Devam eden **${jobs.length}** arkadaş temizleme işlemi durduruldu.`, ephemeral: true });
+      }
+    }
+
+    // --- 9. AUTO-DM BOTU ---
+    if (p === 'auto_dm') {
+      const activeJobs = state.activeJobs;
+
+      if (interaction.isButton() && cid === `${p}_start_autodm`) {
+        const tokens = userTokens.get(userId);
+        if (!tokens || tokens.length === 0) {
+          return interaction.reply({
+            content: '⚠️ Önce "Token Ekle" veya "Toplu Token Ekle" butonundan bir hesap eklemelisiniz!',
+            ephemeral: true
+          });
+        }
+
+        const menu = new StringSelectMenuBuilder()
+          .setCustomId(`${p}_select_account`)
+          .setPlaceholder('Auto-DM gönderecek hesabı seçin...')
+          .addOptions([
+            { label: 'Bütün Hesaplar', value: 'all_accounts', description: 'Eklediğiniz bütün hesapların DM listesindekilere gönderir' },
+            ...tokens.map((t, idx) => ({
+              label: `${t.name} (${t.username})`.slice(0, 100),
+              value: idx.toString(),
+              description: `Seçilen hesap: ${t.name}`.slice(0, 100),
+              emoji: '👤'
+            }))
+          ]);
+
+        return interaction.reply({
+          content: 'DM listesindekilere mesaj göndermek istediğiniz hesabı seçin:',
+          components: [new ActionRowBuilder().addComponents(menu)],
+          ephemeral: true
+        });
+      }
+
+      if (interaction.isStringSelectMenu() && cid === `${p}_select_account`) {
+        const modal = new ModalBuilder()
+          .setCustomId(`${p}_modal_${interaction.values[0]}`)
+          .setTitle('Auto-DM Gönderim Ayarları');
+
+        modal.addComponents(
+          new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+              .setCustomId('dm_message_text')
+              .setLabel('DM yerindekilere gönderilecek mesaj')
+              .setPlaceholder('Göndermek istediğiniz mesajı yazın...')
+              .setStyle(TextInputStyle.Paragraph)
+              .setRequired(true)
+          ),
+          new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+              .setCustomId('excluded_user_ids')
+              .setLabel('Gönderilmeyecek kişilerin ID-si (Her satıra 1 ID)')
+              .setPlaceholder('1184518857679962186\n987654321098765432')
+              .setStyle(TextInputStyle.Paragraph)
+              .setRequired(false)
+          ),
+          new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+              .setCustomId('delay_seconds')
+              .setLabel('Mesaj arası bekleme (saniye, min 2.2)')
+              .setPlaceholder('3')
+              .setStyle(TextInputStyle.Short)
+              .setRequired(false)
+          )
+        );
+
+        return interaction.showModal(modal);
+      }
+
+      if (interaction.isModalSubmit() && cid.startsWith(`${p}_modal_`)) {
+        const selectedValue = cid.replace(`${p}_modal_`, '');
+        const messageText = interaction.fields.getTextInputValue('dm_message_text').trim();
+        const excludedRaw = interaction.fields.getTextInputValue('excluded_user_ids');
+        const delayRaw = interaction.fields.getTextInputValue('delay_seconds').trim();
+
+        if (!messageText) {
+          return interaction.reply({ content: '❌ Gönderilecek mesaj boş olamaz!', ephemeral: true });
+        }
+
+        const parsedDelay = parseFloat(delayRaw);
+        const delaySec = !isNaN(parsedDelay) && parsedDelay >= 2.2 ? parsedDelay : 3;
+        const excludedSet = parseExcludedIds(excludedRaw);
+
+        const tokens = userTokens.get(userId) || [];
+        const targetTokens = selectedValue === 'all_accounts'
+          ? tokens
+          : [tokens[parseInt(selectedValue, 10)]].filter(Boolean);
+
+        if (targetTokens.length === 0) {
+          return interaction.reply({ content: '❌ Seçilen hesap bulunamadı.', ephemeral: true });
+        }
+
+        await interaction.reply({
+          content: `📨 **Auto-DM Başlatıldı!**\n👤 **Hesap Sayısı:** ${targetTokens.length}\n🚫 **İstisna ID Sayısı:** ${excludedSet.size}\n⏱️ **Bekleme:** ${delaySec} sn. (Discord rate-limit koruması aktif)`,
+          ephemeral: true
+        });
+
+        const jobState = { cancelled: false };
+        if (!activeJobs.has(userId)) activeJobs.set(userId, []);
+        activeJobs.get(userId).push(jobState);
+
+        const summaries = [];
+        for (const acc of targetTokens) {
+          if (jobState.cancelled) break;
+          try {
+            const sum = await runAutoDmForAccount(acc, messageText, excludedSet, delaySec, jobState);
+            summaries.push(
+              `• **${sum.accountLabel}**: Gönderildi: **${sum.sentCount}** | Atlandı: **${sum.skippedCount}** | Hata: **${sum.failCount}**`
+            );
+          } catch (err) {
+            summaries.push(`• **${acc.name} (${acc.username})**: ❌ Hata: ${err.message}`);
+          }
+        }
+
+        const currentList = activeJobs.get(userId) || [];
+        activeJobs.set(userId, currentList.filter((j) => j !== jobState));
+
+        const finalText = jobState.cancelled
+          ? `🛑 **Auto-DM işlemi durduruldu!**\n${summaries.join('\n')}`
+          : `✅ **Auto-DM Tamamlandı!**\n${summaries.join('\n')}`;
+
+        await interaction.followUp({ content: finalText, ephemeral: true }).catch(() => {});
+      }
+
+      if (interaction.isButton() && cid === `${p}_stop_all`) {
+        const jobs = activeJobs.get(userId) || [];
+        if (jobs.length === 0) {
+          return interaction.reply({ content: 'ℹ️ Şu anda devam eden Auto-DM işlemi bulunmuyor.', ephemeral: true });
+        }
+        for (const j of jobs) {
+          j.cancelled = true;
+        }
+        activeJobs.set(userId, []);
+        return interaction.reply({ content: `🛑 Devam eden **${jobs.length}** Auto-DM işlemi durduruldu.`, ephemeral: true });
       }
     }
   } catch (err) {
