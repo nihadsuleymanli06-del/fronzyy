@@ -40,7 +40,8 @@ const PANEL_COMMANDS = {
   '!panel-reply': 'reply',
   '!panel-custom-rpc': 'custom_rpc',
   '!panel-rpc': 'ready_rpc',
-  '!panel-dm': 'dm_cleaner'
+  '!panel-dm': 'dm_cleaner',
+  '!panel-friends': 'friend_cleaner'
 };
 
 const READY_GAMES = [
@@ -133,6 +134,11 @@ const modState = {
     userTokens: new Map(),
     dmListCache: new Map(),
     activeCleaners: new Map()
+  },
+  friend_cleaner: {
+    userTokens: new Map(),
+    friendListCache: new Map(),
+    activeCleaners: new Map()
   }
 };
 
@@ -144,7 +150,8 @@ function getModTitle(modKey) {
     reply: 'Fronzyy Auto-Reply Botu',
     custom_rpc: 'Fronzyy Custom RPC Botu',
     ready_rpc: 'Fronzyy Ready RPC Botu',
-    dm_cleaner: 'Fronzyy DM Cleaner'
+    dm_cleaner: 'Fronzyy DM Cleaner',
+    friend_cleaner: 'Fronzyy Friend Cleaner'
   };
   return titles[modKey] || 'Fronzyy Bot';
 }
@@ -206,7 +213,6 @@ async function resolveDmChannelId(userToken, inputId) {
   const cleanId = String(inputId || '').trim();
   if (!cleanId) return null;
 
-  // Önce açık DM kanallarında channelId veya targetUserId ile ara
   try {
     const dms = await fetchUserDmChannels(userToken);
     const byChannel = dms.find((d) => d.channelId === cleanId);
@@ -216,7 +222,6 @@ async function resolveDmChannelId(userToken, inputId) {
     if (byUser) return byUser.channelId;
   } catch {}
 
-  // Eğer kullanıcı ID'si ise yeni DM kanalı açmayı dene
   try {
     const openRes = await fetch('https://discord.com/api/v9/users/@me/channels', {
       method: 'POST',
@@ -232,7 +237,6 @@ async function resolveDmChannelId(userToken, inputId) {
     }
   } catch {}
 
-  // Son çare olarak doğrudan kanal ID olarak kabul et
   return cleanId;
 }
 
@@ -352,6 +356,136 @@ function buildDmPickerComponents(p, accountIndex, dms, totalMatched, searchQuery
     components: [
       new ActionRowBuilder().addComponents(dmSelect),
       new ActionRowBuilder().addComponents(searchBtn, idCleanBtn)
+    ]
+  };
+}
+
+// --- FRIEND LIST CLEANER YARDIMCI FONKSİYONLARI ---
+async function fetchUserFriends(userToken) {
+  const res = await fetch('https://discord.com/api/v9/users/@me/relationships', {
+    headers: { Authorization: userToken }
+  });
+  if (!res.ok) {
+    throw new Error(`Arkadaş listesi alınamadı (HTTP ${res.status})`);
+  }
+  const relationships = await res.json();
+  if (!Array.isArray(relationships)) return [];
+
+  // type === 1 -> Onaylı arkadaşlar (Friend)
+  return relationships
+    .filter((rel) => rel && rel.type === 1 && rel.user)
+    .map((rel) => {
+      const u = rel.user;
+      const label = u.global_name ? `${u.global_name} (@${u.username})` : u.username;
+      return {
+        userId: String(u.id),
+        label: String(label).trim(),
+        username: String(u.username || '').toLowerCase(),
+        globalName: String(u.global_name || '').toLowerCase()
+      };
+    });
+}
+
+async function removeSingleFriend(userToken, targetUserId) {
+  while (true) {
+    const res = await fetch(`https://discord.com/api/v9/users/@me/relationships/${targetUserId}`, {
+      method: 'DELETE',
+      headers: { Authorization: userToken }
+    });
+
+    if (res.status === 429) {
+      const rateData = await res.json().catch(() => ({}));
+      const waitMs = Math.ceil((rateData.retry_after || 2) * 1000) + 250;
+      await new Promise((r) => setTimeout(r, waitMs));
+      continue;
+    }
+
+    if (res.status === 204 || res.ok) {
+      return { success: true };
+    }
+    return { success: false, status: res.status };
+  }
+}
+
+async function removeFriendsBulk(userToken, friendsList, jobState) {
+  let removedCount = 0;
+  let failCount = 0;
+
+  for (const friend of friendsList) {
+    if (jobState.cancelled) break;
+
+    const result = await removeSingleFriend(userToken, friend.userId);
+    if (result.success) {
+      removedCount++;
+    } else {
+      failCount++;
+    }
+
+    // Rate-limit ve hesap güvenliği için güvenli gecikme
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+
+  return { removedCount, failCount };
+}
+
+function buildFriendPickerComponents(p, accountIndex, friends, totalMatched, searchQuery = '') {
+  const limited = friends.slice(0, 24);
+  const options = [];
+
+  if (friends.length > 0 && !searchQuery) {
+    options.push({
+      label: `Tüm Arkadaşları Sil (${friends.length} kişi)`.slice(0, 100),
+      value: 'all_friends',
+      description: 'Bu hesaptaki bütün arkadaşları sırayla siler',
+      emoji: '🗑️'
+    });
+  }
+
+  if (limited.length > 0) {
+    for (let idx = 0; idx < limited.length; idx++) {
+      const f = limited[idx];
+      options.push({
+        label: f.label.slice(0, 100),
+        value: String(idx),
+        description: `Kullanıcı ID: ${f.userId}`.slice(0, 100),
+        emoji: '👤'
+      });
+    }
+  } else {
+    options.push({
+      label: 'Arkadaş bulunamadı',
+      value: 'none',
+      description: 'Farklı arama yapın veya ID ile silin'
+    });
+  }
+
+  const friendSelect = new StringSelectMenuBuilder()
+    .setCustomId(`${p}_pick_friend_${accountIndex}`)
+    .setPlaceholder(limited.length > 0 ? 'Silinecek arkadaşı veya tümünü seçin...' : 'Uygun arkadaş bulunamadı')
+    .setDisabled(limited.length === 0)
+    .addOptions(options);
+
+  const searchBtn = new ButtonBuilder()
+    .setCustomId(`${p}_friend_search_${accountIndex}`)
+    .setLabel('Arkadaş Ara')
+    .setStyle(ButtonStyle.Primary)
+    .setEmoji('🔎');
+
+  const idRemoveBtn = new ButtonBuilder()
+    .setCustomId(`${p}_friend_by_id_${accountIndex}`)
+    .setLabel('ID ile Sil')
+    .setStyle(ButtonStyle.Secondary)
+    .setEmoji('🆔');
+
+  const headerText = searchQuery
+    ? `🔎 **"${searchQuery}"** araması için **${totalMatched}** arkadaş bulundu. Hangisini silmek istersiniz?`
+    : `👥 Listede toplam **${totalMatched}** arkadaş bulundu. Tek tek silebilir, **Tüm Arkadaşları Sil** diyebilir, **Arkadaş Ara** veya **ID ile Sil** kullanabilirsiniz:`;
+
+  return {
+    content: headerText,
+    components: [
+      new ActionRowBuilder().addComponents(friendSelect),
+      new ActionRowBuilder().addComponents(searchBtn, idRemoveBtn)
     ]
   };
 }
@@ -841,6 +975,13 @@ function buildPanelComponents(modKey) {
       .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Toplu Token Ekle** : Her satıra bir token yazarak birden fazla hesabı aynı anda eklersiniz.'))
       .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Token Sil** : Eklediğiniz tokenleri tek tek veya tümünü silebilirsiniz.'))
       .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Durdur** : Devam eden DM temizleme işlemini durdurur.'));
+  } else if (modKey === 'friend_cleaner') {
+    container
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Temizle** : Hesap seçin, arkadaş listesinden kişi seçin, **Tüm Arkadaşları Sil** deyin, **Arkadaş Ara** ile arayın veya **ID ile Sil** ile arkadaş listenizi temizleyin.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Token Ekle** : Tekli token eklemenizi sağlar.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Toplu Token Ekle** : Her satıra bir token yazarak birden fazla hesabı aynı anda eklersiniz.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Token Sil** : Eklediğiniz tokenleri tek tek veya tümünü silebilirsiniz.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Durdur** : Devam eden toplu arkadaş silme işlemini durdurur.'));
   }
 
   container
@@ -856,6 +997,8 @@ function buildPanelComponents(modKey) {
       ? new ButtonBuilder().setCustomId(`${modKey}_add_hs`).setLabel('Rozet Ekle').setStyle(ButtonStyle.Success).setEmoji('🛡️')
       : modKey === 'dm_cleaner'
       ? new ButtonBuilder().setCustomId(`${modKey}_start_clean`).setLabel('Temizle').setStyle(ButtonStyle.Success).setEmoji('🧹')
+      : modKey === 'friend_cleaner'
+      ? new ButtonBuilder().setCustomId(`${modKey}_start_clean`).setLabel('Temizle').setStyle(ButtonStyle.Success).setEmoji('👥')
       : new ButtonBuilder().setCustomId(`${modKey}_start_action`).setLabel('Başlat').setStyle(ButtonStyle.Success).setEmoji('▶️');
 
   const row1 = new ActionRowBuilder().addComponents(
@@ -1801,6 +1944,7 @@ client.on('interactionCreate', async (interaction) => {
             d.targetUserId.includes(query)
         );
 
+        dmListCache.set(`${userId}:${accIndex}:filtered`, matched);
         const picker = buildDmPickerComponents(p, accIndex, matched, matched.length, query);
         return interaction.editReply(picker);
       }
@@ -1872,8 +2016,12 @@ client.on('interactionCreate', async (interaction) => {
 
         const tokens = userTokens.get(userId) || [];
         const account = tokens[accIndex];
-        const cachedDms = dmListCache.get(`${userId}:${accIndex}`) || [];
+        const cachedDms =
+          dmListCache.get(`${userId}:${accIndex}:filtered`) ||
+          dmListCache.get(`${userId}:${accIndex}`) ||
+          [];
         const selectedDm = cachedDms[parseInt(choiceVal, 10)];
+        dmListCache.delete(`${userId}:${accIndex}:filtered`);
 
         if (!account || !selectedDm) {
           return interaction.update({ content: '⚠️ DM seçimi zaman aşımına uğradı. Lütfen **Temizle** butonuna tekrar basın.', components: [] });
@@ -1919,6 +2067,247 @@ client.on('interactionCreate', async (interaction) => {
         }
         activeCleaners.set(userId, []);
         return interaction.reply({ content: `🛑 Devam eden **${jobs.length}** DM temizleme işlemi durduruldu.`, ephemeral: true });
+      }
+    }
+
+    // --- 8. FRIEND LIST CLEANER ---
+    if (p === 'friend_cleaner') {
+      const friendListCache = state.friendListCache;
+      const activeCleaners = state.activeCleaners;
+
+      if (interaction.isButton() && cid === `${p}_start_clean`) {
+        const tokens = userTokens.get(userId);
+        if (!tokens || tokens.length === 0) {
+          return interaction.reply({
+            content: '⚠️ Önce "Token Ekle" veya "Toplu Token Ekle" butonundan bir hesap eklemelisiniz!',
+            ephemeral: true
+          });
+        }
+
+        const menu = new StringSelectMenuBuilder()
+          .setCustomId(`${p}_select_account`)
+          .setPlaceholder('Arkadaş listesi temizlenecek hesabı seçin...')
+          .addOptions(
+            tokens.map((t, idx) => ({
+              label: `${t.name} (${t.username})`.slice(0, 100),
+              value: idx.toString(),
+              description: `Seçilen hesap: ${t.name}`.slice(0, 100),
+              emoji: '👤'
+            }))
+          );
+
+        return interaction.reply({
+          content: 'Hangi hesabın arkadaş listesini temizlemek istiyorsunuz?',
+          components: [new ActionRowBuilder().addComponents(menu)],
+          ephemeral: true
+        });
+      }
+
+      if (interaction.isStringSelectMenu() && cid === `${p}_select_account`) {
+        const accIndex = parseInt(interaction.values[0], 10);
+        const tokens = userTokens.get(userId) || [];
+        const account = tokens[accIndex];
+        if (!account) {
+          return interaction.update({ content: '❌ Seçilen hesap bulunamadı.', components: [] });
+        }
+
+        await interaction.update({ content: `⏳ **${account.name}** hesabının arkadaş listesi yükleniyor...`, components: [] });
+
+        try {
+          const friends = await fetchUserFriends(account.token);
+          friendListCache.set(`${userId}:${accIndex}`, friends);
+          friendListCache.delete(`${userId}:${accIndex}:filtered`);
+          const picker = buildFriendPickerComponents(p, accIndex, friends, friends.length);
+          return interaction.editReply(picker);
+        } catch (err) {
+          const fallbackIdBtn = new ButtonBuilder()
+            .setCustomId(`${p}_friend_by_id_${accIndex}`)
+            .setLabel('ID ile Sil')
+            .setStyle(ButtonStyle.Secondary)
+            .setEmoji('🆔');
+          return interaction.editReply({
+            content: `⚠️ Arkadaş listesi otomatik çekilemedi (${err.message}). **ID ile Sil** butonu ile doğrudan Kullanıcı ID girerek arkadaşlıktan çıkarabilirsiniz:`,
+            components: [new ActionRowBuilder().addComponents(fallbackIdBtn)]
+          });
+        }
+      }
+
+      if (interaction.isButton() && cid.startsWith(`${p}_friend_search_`)) {
+        const accIndex = cid.replace(`${p}_friend_search_`, '');
+        const modal = new ModalBuilder()
+          .setCustomId(`${p}_friend_search_modal_${accIndex}`)
+          .setTitle('Arkadaş Ara');
+        modal.addComponents(
+          new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+              .setCustomId('friend_search_query')
+              .setLabel('Kullanıcı adı, görünen ad veya ID')
+              .setPlaceholder('Örn: ali, ahmet, 123456789012345678...')
+              .setStyle(TextInputStyle.Short)
+              .setRequired(true)
+          )
+        );
+        return interaction.showModal(modal);
+      }
+
+      if (interaction.isModalSubmit() && cid.startsWith(`${p}_friend_search_modal_`)) {
+        const accIndex = parseInt(cid.replace(`${p}_friend_search_modal_`, ''), 10);
+        const query = interaction.fields.getTextInputValue('friend_search_query').trim().toLowerCase();
+        const tokens = userTokens.get(userId) || [];
+        const account = tokens[accIndex];
+        if (!account) {
+          return interaction.reply({ content: '❌ Hesap bulunamadı.', ephemeral: true });
+        }
+
+        await interaction.deferReply({ ephemeral: true });
+        let allFriends = friendListCache.get(`${userId}:${accIndex}`);
+        if (!allFriends) {
+          allFriends = await fetchUserFriends(account.token);
+          friendListCache.set(`${userId}:${accIndex}`, allFriends);
+        }
+
+        const matched = allFriends.filter(
+          (f) =>
+            f.label.toLowerCase().includes(query) ||
+            f.username.includes(query) ||
+            f.globalName.includes(query) ||
+            f.userId.includes(query)
+        );
+
+        friendListCache.set(`${userId}:${accIndex}:filtered`, matched);
+        const picker = buildFriendPickerComponents(p, accIndex, matched, matched.length, query);
+        return interaction.editReply(picker);
+      }
+
+      if (interaction.isButton() && cid.startsWith(`${p}_friend_by_id_`)) {
+        const accIndex = cid.replace(`${p}_friend_by_id_`, '');
+        const modal = new ModalBuilder()
+          .setCustomId(`${p}_friend_id_modal_${accIndex}`)
+          .setTitle('ID ile Arkadaş Sil');
+        modal.addComponents(
+          new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+              .setCustomId('target_friend_user_id')
+              .setLabel('Silinecek Kullanıcının ID-si')
+              .setPlaceholder('Örn: 123456789012345678')
+              .setStyle(TextInputStyle.Short)
+              .setRequired(true)
+          )
+        );
+        return interaction.showModal(modal);
+      }
+
+      if (interaction.isModalSubmit() && cid.startsWith(`${p}_friend_id_modal_`)) {
+        const accIndex = parseInt(cid.replace(`${p}_friend_id_modal_`, ''), 10);
+        const targetUserId = interaction.fields.getTextInputValue('target_friend_user_id').trim();
+        const tokens = userTokens.get(userId) || [];
+        const account = tokens[accIndex];
+        if (!account) {
+          return interaction.reply({ content: '❌ Hesap bulunamadı.', ephemeral: true });
+        }
+
+        await interaction.deferReply({ ephemeral: true });
+        const result = await removeSingleFriend(account.token, targetUserId);
+
+        const resultMessage = result.success
+          ? `✅ **Arkadaş Silme Tamamlandı!**\n👤 **Hesap:** ${account.name} (${account.username})\n🆔 **Silinen Kullanıcı ID:** \`${targetUserId}\``
+          : `❌ Kullanıcı silinemedi (HTTP ${result.status}). ID-nin doğru ve arkadaş listenizde olduğundan emin olun.`;
+
+        if (result.success) {
+          try {
+            await interaction.user.send(resultMessage);
+          } catch {}
+        }
+
+        return interaction.editReply({ content: resultMessage });
+      }
+
+      if (interaction.isStringSelectMenu() && cid.startsWith(`${p}_pick_friend_`)) {
+        const accIndex = parseInt(cid.replace(`${p}_pick_friend_`, ''), 10);
+        const choiceVal = interaction.values[0];
+        if (choiceVal === 'none') {
+          return interaction.update({ content: 'ℹ️ Seçilecek arkadaş bulunamadı.', components: [] });
+        }
+
+        const tokens = userTokens.get(userId) || [];
+        const account = tokens[accIndex];
+        const allFriends = friendListCache.get(`${userId}:${accIndex}`) || [];
+        const activeList = friendListCache.get(`${userId}:${accIndex}:filtered`) || allFriends;
+        friendListCache.delete(`${userId}:${accIndex}:filtered`);
+
+        if (!account) {
+          return interaction.update({ content: '⚠️ Hesap bulunamadı. Lütfen **Temizle** butonuna tekrar basın.', components: [] });
+        }
+
+        if (choiceVal === 'all_friends') {
+          if (allFriends.length === 0) {
+            return interaction.update({ content: 'ℹ️ Bu hesapta silinecek arkadaş bulunmuyor.', components: [] });
+          }
+
+          await interaction.update({
+            content: `🧹 **${account.name} (${account.username})** hesabındaki **${allFriends.length}** arkadaş siliniyor...`,
+            components: []
+          });
+
+          const jobState = { cancelled: false, accountName: `${account.name} (${account.username})` };
+          if (!activeCleaners.has(userId)) activeCleaners.set(userId, []);
+          activeCleaners.get(userId).push(jobState);
+
+          try {
+            const { removedCount, failCount } = await removeFriendsBulk(account.token, allFriends, jobState);
+            const list = activeCleaners.get(userId) || [];
+            activeCleaners.set(userId, list.filter((j) => j !== jobState));
+
+            const resultMessage = jobState.cancelled
+              ? `🛑 Toplu arkadaş silme işlemi durduruldu.\n👤 **Hesap:** ${account.name} (${account.username})\n🗑️ **Silinen Arkadaş Sayısı:** **${removedCount}**\n❌ **Başarısız:** **${failCount}**`
+              : `✅ **Arkadaş Listesi Temizleme Tamamlandı!**\n👤 **Hesap:** ${account.name} (${account.username})\n🗑️ **Silinen Arkadaş Sayısı:** **${removedCount}**\n❌ **Başarısız:** **${failCount}**`;
+
+            try {
+              await interaction.user.send(resultMessage);
+            } catch {}
+
+            return interaction.editReply({ content: resultMessage });
+          } catch (err) {
+            const list = activeCleaners.get(userId) || [];
+            activeCleaners.set(userId, list.filter((j) => j !== jobState));
+            return interaction.editReply({ content: `❌ Hata oluştu: ${err.message}` });
+          }
+        }
+
+        const selectedFriend = activeList[parseInt(choiceVal, 10)];
+        if (!selectedFriend) {
+          return interaction.update({ content: '⚠️ Arkadaş seçimi zaman aşımına uğradı. Lütfen **Temizle** butonuna tekrar basın.', components: [] });
+        }
+
+        await interaction.update({
+          content: `🧹 **${selectedFriend.label}** arkadaş listesinden siliniyor...`,
+          components: []
+        });
+
+        const result = await removeSingleFriend(account.token, selectedFriend.userId);
+        const resultMessage = result.success
+          ? `✅ **Arkadaş Silme Tamamlandı!**\n👤 **Hesap:** ${account.name} (${account.username})\n🗑️ **Silinen Kişi:** **${selectedFriend.label}** (\`${selectedFriend.userId}\`)`
+          : `❌ **${selectedFriend.label}** silinemedi (HTTP ${result.status}).`;
+
+        if (result.success) {
+          try {
+            await interaction.user.send(resultMessage);
+          } catch {}
+        }
+
+        return interaction.editReply({ content: resultMessage });
+      }
+
+      if (interaction.isButton() && cid === `${p}_stop_all`) {
+        const jobs = activeCleaners.get(userId) || [];
+        if (jobs.length === 0) {
+          return interaction.reply({ content: 'ℹ️ Şu anda devam eden arkadaş temizleme işlemi bulunmuyor.', ephemeral: true });
+        }
+        for (const j of jobs) {
+          j.cancelled = true;
+        }
+        activeCleaners.set(userId, []);
+        return interaction.reply({ content: `🛑 Devam eden **${jobs.length}** arkadaş temizleme işlemi durduruldu.`, ephemeral: true });
       }
     }
   } catch (err) {
