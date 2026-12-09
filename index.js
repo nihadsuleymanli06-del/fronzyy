@@ -23,7 +23,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.get('/', (req, res) => {
-  res.send('Fronzyy All-in-One Bot aktif ve çalışıyor!');
+  res.send('Fronzyy Bot aktif ve çalışıyor!');
 });
 
 app.listen(PORT, () => {
@@ -32,6 +32,7 @@ app.listen(PORT, () => {
 // -------------------------------------------
 
 const OWNER_ID = '1184518857679962186';
+const AUTO_VOICE_CHANNEL_ID = '1570875201158258832';
 
 const PANEL_COMMANDS = {
   '!panel-spam': 'spam',
@@ -120,9 +121,59 @@ const client = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
-    GatewayIntentBits.DirectMessages
+    GatewayIntentBits.DirectMessages,
+    GatewayIntentBits.GuildVoiceStates
   ]
 });
+
+let autoVoiceReconnectTimer = null;
+
+function joinBotVoiceChannel(botClient, channelId, delayMs = 0) {
+  if (!channelId) return;
+  if (autoVoiceReconnectTimer) clearTimeout(autoVoiceReconnectTimer);
+
+  const attemptJoin = async () => {
+    try {
+      const channel = await botClient.channels.fetch(channelId).catch(() => null);
+      if (!channel || !channel.guild || !channel.isVoiceBased()) {
+        console.error(`Oto-ses kanalı bulunamadı veya ses kanalı değil (${channelId}).`);
+        return;
+      }
+
+      botClient.ws.broadcast({
+        op: 4,
+        d: {
+          guild_id: channel.guild.id,
+          channel_id: channel.id,
+          self_mute: true,
+          self_deaf: true
+        }
+      });
+      console.log(`Oto-ses kanalına bağlandı: ${channel.name || channelId}`);
+    } catch (err) {
+      console.error('Oto-ses bağlantı hatası:', err.message);
+      autoVoiceReconnectTimer = setTimeout(attemptJoin, 6000);
+    }
+  };
+
+  if (delayMs > 0) {
+    autoVoiceReconnectTimer = setTimeout(attemptJoin, delayMs);
+  } else {
+    attemptJoin();
+  }
+}
+
+async function notifyOwnerBotActive(botClient) {
+  if (!OWNER_ID) return;
+  try {
+    const owner = await botClient.users.fetch(OWNER_ID);
+    if (owner) {
+      await owner.send('✅ **Fronzyy Bot aktif oldu!**');
+    }
+  } catch (err) {
+    console.error('Bot aktif DM gönderme hatası:', err.message);
+  }
+}
 
 const modState = {
   spam: { userTokens: new Map(), activeSpams: new Map() },
@@ -1170,6 +1221,18 @@ client.once('ready', () => {
     name: 'powered by Fronzyy',
     type: ActivityType.Playing
   });
+  notifyOwnerBotActive(client);
+  joinBotVoiceChannel(client, AUTO_VOICE_CHANNEL_ID);
+});
+
+client.on('voiceStateUpdate', (oldState, newState) => {
+  if (
+    oldState.member?.id === client.user?.id &&
+    oldState.channelId === AUTO_VOICE_CHANNEL_ID &&
+    newState.channelId !== AUTO_VOICE_CHANNEL_ID
+  ) {
+    joinBotVoiceChannel(client, AUTO_VOICE_CHANNEL_ID, 3000);
+  }
 });
 
 client.on('messageCreate', async (message) => {
