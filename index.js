@@ -1188,14 +1188,24 @@ function buildPanelComponents(modKey) {
       .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Durdur** : Devam eden toplu DM gönderim işlemini durdurur.'));
   } else if (modKey === 'qr_bot') {
     container
-      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **QR Yarat** : Link (`https://...`) veya istənilən mətni yazıb dərhal **PNG** formatında QR kod yaradın.'))
-      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Sürətli Əmr** : Kanalda `!qr <link>` yazaraq da birbaşa QR kod əldə edə bilərsiniz.'))
-      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Token Ekle / Toplu Token Ekle / Token Sil** : Standart idarəetmə düymələri aktivdir.'));
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **QR Oluştur** : Bağlantı (`https://...`) veya herhangi bir metni girerek anında **PNG** formatında QR kod oluşturun.'))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent('• **Hızlı Komut** : Sohbette `!qr <bağlantı>` yazarak doğrudan QR kod alabilirsiniz.'));
   }
 
   container
     .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
     .addTextDisplayComponents(new TextDisplayBuilder().setContent('-# Copyright © Developed by Fronzyy 2026'));
+
+  if (modKey === 'qr_bot') {
+    const qrRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`${modKey}_create_qr`)
+        .setLabel('QR Oluştur')
+        .setStyle(ButtonStyle.Success)
+        .setEmoji('📱')
+    );
+    return [container, qrRow];
+  }
 
   const primaryBtn =
     modKey === 'spam'
@@ -1210,8 +1220,6 @@ function buildPanelComponents(modKey) {
       ? new ButtonBuilder().setCustomId(`${modKey}_start_clean`).setLabel('Temizle').setStyle(ButtonStyle.Success).setEmoji('👥')
       : modKey === 'auto_dm'
       ? new ButtonBuilder().setCustomId(`${modKey}_start_autodm`).setLabel('DM Gönder').setStyle(ButtonStyle.Success).setEmoji('📨')
-      : modKey === 'qr_bot'
-      ? new ButtonBuilder().setCustomId(`${modKey}_create_qr`).setLabel('QR Yarat').setStyle(ButtonStyle.Success).setEmoji('📱')
       : new ButtonBuilder().setCustomId(`${modKey}_start_action`).setLabel('Başlat').setStyle(ButtonStyle.Success).setEmoji('▶️');
 
   const row1 = new ActionRowBuilder().addComponents(
@@ -1224,7 +1232,7 @@ function buildPanelComponents(modKey) {
     new ButtonBuilder().setCustomId(`${modKey}_remove_token_panel`).setLabel('Token Sil').setStyle(ButtonStyle.Danger).setEmoji('🗑️')
   );
 
-  if (modKey !== 'hypesquad' && modKey !== 'qr_bot') {
+  if (modKey !== 'hypesquad') {
     row2.addComponents(
       new ButtonBuilder()
         .setCustomId(`${modKey}_stop_all`)
@@ -1266,17 +1274,17 @@ client.on('messageCreate', async (message) => {
   if (message.content.startsWith('!qr ')) {
     const rawTarget = message.content.slice(4).trim();
     if (!rawTarget) {
-      return message.reply('❌ Zəhmət olmasa QR kod yaratmaq üçün link və ya mətn yazın. Məsələn: `!qr https://example.com`');
+      return message.reply('❌ Lütfen QR kod oluşturmak için bir bağlantı veya metin yazın. Örnek: `!qr https://example.com`');
     }
     try {
       const attachment = await generateQrAttachment(rawTarget.slice(0, 1000));
       return await message.reply({
-        content: `📱 **QR Kod Hazırdır!**\n🔗 **Məzmun:** \`${rawTarget.slice(0, 300)}\``,
+        content: `📱 **QR Kod Hazır!**\n🔗 **İçerik:** \`${rawTarget.slice(0, 300)}\``,
         files: [attachment]
       });
     } catch (err) {
       console.error('QR komutu hatası:', err);
-      return message.reply('❌ QR kod yaradılarkən xəta baş verdi.');
+      return message.reply('❌ QR kod oluşturulurken bir hata oluştu.');
     }
   }
 
@@ -1315,6 +1323,47 @@ client.on('interactionCreate', async (interaction) => {
   const title = getModTitle(p);
 
   try {
+    // --- 10. QR BOTU ---
+    if (p === 'qr_bot') {
+      if (interaction.isButton() && cid === `${p}_create_qr`) {
+        const modal = new ModalBuilder()
+          .setCustomId(`${p}_qr_modal`)
+          .setTitle('QR Kod Oluştur');
+
+        const linkInput = new TextInputBuilder()
+          .setCustomId('qr_target_value')
+          .setLabel('Bağlantı veya metin girin')
+          .setPlaceholder('https://example.com')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true);
+
+        modal.addComponents(new ActionRowBuilder().addComponents(linkInput));
+        return await interaction.showModal(modal);
+      }
+
+      if (interaction.isModalSubmit() && cid === `${p}_qr_modal`) {
+        const targetValue = interaction.fields.getTextInputValue('qr_target_value').trim();
+        if (!targetValue) {
+          return interaction.reply({ content: '❌ Bağlantı veya metin boş olamaz!', ephemeral: true });
+        }
+
+        await interaction.deferReply({ ephemeral: true });
+        try {
+          const attachment = await generateQrAttachment(targetValue.slice(0, 1000));
+          const currentCount = (state.generatedCount.get(userId) || 0) + 1;
+          state.generatedCount.set(userId, currentCount);
+
+          return await interaction.editReply({
+            content: `📱 **QR Kod Hazır!** (#${currentCount})\n🔗 **İçerik:** \`${targetValue.slice(0, 300)}\``,
+            files: [attachment]
+          });
+        } catch (err) {
+          console.error('QR modal hatası:', err);
+          return await interaction.editReply({ content: '❌ QR kod oluşturulurken bir hata oluştu.' });
+        }
+      }
+    }
+
     // --- TOKEN EKLE / TOPLU EKLE / SİL ---
     if (interaction.isButton() && cid === `${p}_add_token`) {
       const modal = new ModalBuilder().setCustomId(`${p}_token_modal`).setTitle('Discord Token Ekle');
@@ -1442,47 +1491,6 @@ client.on('interactionCreate', async (interaction) => {
       const index = parseInt(selectedValue, 10);
       const removedAccount = tokens.splice(index, 1)[0];
       return interaction.reply({ content: `❌ Başarıyla silindi: **${removedAccount.name} (${removedAccount.username})**`, ephemeral: true });
-    }
-
-    // --- 10. QR BOTU ---
-    if (p === 'qr_bot') {
-      if (interaction.isButton() && cid === `${p}_create_qr`) {
-        const modal = new ModalBuilder()
-          .setCustomId(`${p}_qr_modal`)
-          .setTitle('QR Kod Yarat');
-
-        const linkInput = new TextInputBuilder()
-          .setCustomId('qr_target_value')
-          .setLabel('Link və ya mətn daxil edin')
-          .setPlaceholder('https://example.com')
-          .setStyle(TextInputStyle.Short)
-          .setRequired(true);
-
-        modal.addComponents(new ActionRowBuilder().addComponents(linkInput));
-        return await interaction.showModal(modal);
-      }
-
-      if (interaction.isModalSubmit() && cid === `${p}_qr_modal`) {
-        const targetValue = interaction.fields.getTextInputValue('qr_target_value').trim();
-        if (!targetValue) {
-          return interaction.reply({ content: '❌ Link və ya mətn boş ola bilməz!', ephemeral: true });
-        }
-
-        await interaction.deferReply({ ephemeral: true });
-        try {
-          const attachment = await generateQrAttachment(targetValue.slice(0, 1000));
-          const currentCount = (state.generatedCount.get(userId) || 0) + 1;
-          state.generatedCount.set(userId, currentCount);
-
-          return await interaction.editReply({
-            content: `📱 **QR Kod Hazırdır!** (#${currentCount})\n🔗 **Məzmun:** \`${targetValue.slice(0, 300)}\``,
-            files: [attachment]
-          });
-        } catch (err) {
-          console.error('QR modal hatası:', err);
-          return await interaction.editReply({ content: '❌ QR kod yaradılarkən xəta baş verdi.' });
-        }
-      }
     }
 
     // --- 1. SPAM BOTU ---
